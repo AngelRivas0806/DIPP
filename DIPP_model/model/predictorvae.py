@@ -125,7 +125,14 @@ class PredictorVAE(nn.Module):
         self.embed_dim      = embed_dim
         self.pedestrian_net = AgentEncoder(embed_dim=self.embed_dim)    # Encoding the history of each agent: ego and neighbors (embed_dim)
         self.agent_agent_net= Agent2AgentVAE(modes=num_modes, tokens_dim=embed_dim) # Inter agent attention module
-        self.ego_decoder = EgoDecoderVAE(future_steps=self._future_steps, token_dims=288)
+        num_cost_weights = 8 if self.use_map else 7
+
+        self.ego_decoder = EgoDecoderVAE(
+            future_steps=self._future_steps,
+            token_dims=288,
+            num_cost_weights=num_cost_weights
+        )
+        
         self.neighbor_decoder = DecoderVAE(future_steps=self._future_steps, token_dims=288, num_neighbors=num_neighbors, predict_positions=predict_positions)
         if self.use_map:
             self.map_encoder = MapEncoder(embed_dim=self.embed_dim)

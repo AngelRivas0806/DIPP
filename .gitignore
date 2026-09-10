@@ -3,3 +3,6 @@
 *.png
 *.pth
 *_log/*
+environment.yml
+proof.py
+process_map.py

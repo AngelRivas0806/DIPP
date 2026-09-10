@@ -17,6 +17,7 @@ from model.planner import MotionPlanner
 from model.predictor import Predictor
 from model.predictorvae import PredictorVAE
 
+
 # =========================
 """Train a single epoch"""
 # =========================
@@ -41,15 +42,6 @@ def train_epoch(data_loader, predictor, planner, optimizer, use_planning):
             map_segments = batch[3].to(args.device)  # (B,M,4)
             map_mask     = batch[4].to(args.device)  # (B,M)
 
-        # if map_mask is not None:
-        #     valid_counts = map_mask.bool().sum(dim=1)
-
-        #     if batch_idx < 5:
-        #         print("map valid counts:", valid_counts.detach().cpu().numpy())
-        #         print("min valid:", int(valid_counts.min().item()))
-        #         print("num empty:", int((valid_counts == 0).sum().item()))
-
-        # current_state: (B, 11, feat) with the last observed state of ego and neighbors
         current_state = torch.cat([ego.unsqueeze(1), neighbors[..., :-1]], dim=1)[:, :, -1]
 
         # weights: máscara para vecinos presentes (no-0)
@@ -63,32 +55,6 @@ def train_epoch(data_loader, predictor, planner, optimizer, use_planning):
             print(f"ground_truth.shape: {ground_truth.shape}")
             print(f"ego device: {ego.device}")
         # ========================================================
-
-        # --- DEBUG: imprime segmentos de la primera muestra del batch ---
-        # if batch_idx == 0 and map_segments is not None:
-
-        #     for i in range(10):
-        #         mask0 = map_mask[i].bool()  # (M,)
-        #         segs0 = map_segments[i][mask0]  # (n_valid,4)
-
-        #         print("\n=== FIRST SAMPLE MAP SEGMENTS (ego-frame, clipped) ===")
-        #         print("num_valid:", int(mask0.sum().item()))
-        #         if segs0.numel() == 0:
-        #             print("No valid segments in sample 0.")
-        #         else:
-        #             # imprime hasta 8 segmentos para no saturar
-        #             n_show = min(8, segs0.shape[0])
-        #             print(segs0[:n_show].detach().cpu().numpy())
-
-        #             # extra: longitudes de esos segmentos
-        #             a = segs0[:n_show, 0:2]
-        #             b = segs0[:n_show, 2:4]
-        #             lens = torch.norm(b - a, dim=1)
-        #             print("lengths:", lens.detach().cpu().numpy())
-        #             print("map_segments shape:", map_segments.shape)   # (B, M, 4)
-        #             print("map_mask sum sample0:", int(map_mask[0].bool().sum().item()))  # n_valid
-        #             print("map_max_segments (M):", map_segments.shape[1])
-        # predict
         optimizer.zero_grad()
 
         # ======================================================================
@@ -111,7 +77,7 @@ def train_epoch(data_loader, predictor, planner, optimizer, use_planning):
                 plans, predictions, cost_function_weights, mu, logvar, priori_mu, priori_logvar = predictor(
                     ego, neighbors, ground_truth, map_segments, map_mask)
 
-            plan_trajs = torch.stack([bicycle_model(plans[:, i], ego[:, -1])[:, :, :2] for i in range(1)],dim=1)  # (B,1,T,2)
+            plan_trajs = torch.stack([kinematic_model(plans[:, i], ego[:, -1])[:, :, :2] for i in range(1)],dim=1)  # (B,1,T,2)
 
             # ================================
             """learning prior - use_prior """
@@ -128,15 +94,8 @@ def train_epoch(data_loader, predictor, planner, optimizer, use_planning):
 
             # ======================================================================
             if batch_idx == 0:
-                weights_to_print = cost_function_weights[0].detach().cpu().numpy()
-                np.set_printoptions(precision=4, suppress=True)
-                print(f"\n{'='*50}")
-                print(f"Inicio de la Época")
-                print(f"Cost Weights: {weights_to_print}")
-                print(f"{'='*50}\n")
+                print_cost_weights(cost_function_weights, args.use_map)
             # =======================================================================
-
-
 
             # ====================
             """With Planning"""
@@ -163,34 +122,46 @@ def train_epoch(data_loader, predictor, planner, optimizer, use_planning):
                     "w_steer_change": w[:, 3].unsqueeze(1),
                     "w_collision":    w[:, 4].unsqueeze(1),
                     "w_speed_limit":  w[:, 5].unsqueeze(1),
-                    "w_endpoint_goal": w[:, 6].unsqueeze(1),}
+                    "w_endpoint_goal": w[:, 6].unsqueeze(1),
+                    }
+                if getattr(planner, "use_map", False):
+                    if map_segments is None or map_mask is None:
+                        raise ValueError("planner.use_map=True requiere map_segments y map_mask")
+
+                    if w.shape[1] < 8:
+                        raise ValueError(
+                            f"El planner con mapa requiere 8 pesos, pero la red produjo {w.shape[1]}."
+                        )
+
+                    planner_inputs["map_segments"] = map_segments.to(
+                        device=plan.device,
+                        dtype=plan.dtype
+                    )
+
+                    planner_inputs["map_mask"] = map_mask.to(
+                        device=plan.device,
+                        dtype=plan.dtype
+                    )
+
+                    planner_inputs["w_obstacle"] = w[:, 7].unsqueeze(1)
+                
+                planner_inputs = add_map_inputs_to_planner(
+                    planner_inputs=planner_inputs,
+                    planner=planner,
+                    map_segments=map_segments,
+                    map_mask=map_mask,
+                    batch_size=ego.shape[0],
+                    device=ego.device,
+                    dtype=plan.dtype,
+                )
 
                 final_values, info = planner.layer.forward(planner_inputs)
                 u_opt = final_values["control_variables"].view(-1, 12, 2)
-                ego_traj = bicycle_model(u_opt, ego[:, -1], dt=0.4)
+                ego_traj = kinematic_model(u_opt, ego[:, -1], dt=0.4)
 
                 plan = ego_traj[:, :, :3]   # x, y, theta
                 speed = ego_traj[:, :, 3]   # v
 
-                # Calcular cada residuo en PyTorch para que el gradiente llegue a cost_weights
-                # dt = 0.4
-                # w_acc          = w[:, 0].mean()
-                # w_jerk         = w[:, 1].mean()
-                # w_steer        = w[:, 2].mean()
-                # w_steer_change = w[:, 3].mean()
-                # w_col          = w[:, 4].mean()
-                # w_speed        = w[:, 5].mean()
-
-                # acc    = u_opt[:, :, 0]                            # (B, T)
-                # jerk   = torch.diff(acc,   dim=1) / dt            # (B, T-1)
-                # steer  = u_opt[:, :, 1]                           # (B, T)
-                # ds     = torch.diff(steer, dim=1) / dt            # (B, T-1)
-
-                
-                # speed_violation = torch.clamp(speed - args.max_speed, min=0.0)
-                # speed_reg = speed_violation.pow(2).mean()
-
-                # imitacion sobre plan optimizado — suma
                 imitation_loss = F.smooth_l1_loss(plan[:, :, :2], ground_truth[:, 0, :, :2], reduction='sum')
 
                 plan_cost = info.last_err.mean() if hasattr(info, "last_err") else 0
@@ -224,7 +195,7 @@ def train_epoch(data_loader, predictor, planner, optimizer, use_planning):
                 plans, predictions, scores, cost_function_weights = predictor(ego, neighbors, map_segments, map_mask)
 
 
-            plan_trajs = torch.stack([bicycle_model(plans[:, i], ego[:, -1])[:, :, :2] for i in range(NUM_MODES)], dim=1)
+            plan_trajs = torch.stack([kinematic_model(plans[:, i], ego[:, -1])[:, :, :2] for i in range(NUM_MODES)], dim=1)
 
             # ego_in_pred_loss=False cuando use_planning: el ego se supervisa via imitation_loss sobre plan optimizado
             _, pred_loss, score_loss, best_mode = MFMA_loss(plan_trajs, predictions, scores, ground_truth, weights,
@@ -240,12 +211,7 @@ def train_epoch(data_loader, predictor, planner, optimizer, use_planning):
 
             # ======================================================================
             if batch_idx == 0:
-                weights_to_print = cost_function_weights[0].detach().cpu().numpy()
-                np.set_printoptions(precision=4, suppress=True)
-                print(f"\n{'='*50}")
-                print(f"Inicio de la Época")
-                print(f"Cost Weights: {weights_to_print}")
-                print(f"{'='*50}\n")
+                print_cost_weights(cost_function_weights, args.use_map)
             # =======================================================================
 
             # ==================
@@ -278,38 +244,43 @@ def train_epoch(data_loader, predictor, planner, optimizer, use_planning):
                     "w_collision":    w[:, 4].unsqueeze(1),
                     "w_speed_limit":  w[:, 5].unsqueeze(1),
                     "w_endpoint_goal": w[:, 6].unsqueeze(1),}
+                
+                if getattr(planner, "use_map", False):
+                    if map_segments is None or map_mask is None:
+                        raise ValueError("planner.use_map=True requiere map_segments y map_mask")
 
+                    if w.shape[1] < 8:
+                        raise ValueError(
+                            f"El planner con mapa requiere 8 pesos, pero la red produjo {w.shape[1]}."
+                        )
+
+                    planner_inputs["map_segments"] = map_segments.to(
+                        device=plan.device,
+                        dtype=plan.dtype
+                    )
+
+                    planner_inputs["map_mask"] = map_mask.to(
+                        device=plan.device,
+                        dtype=plan.dtype
+                    )
+
+                    planner_inputs["w_obstacle"] = w[:, 7].unsqueeze(1)
+
+                planner_inputs = add_map_inputs_to_planner(
+                    planner_inputs=planner_inputs,
+                    planner=planner,
+                    map_segments=map_segments,
+                    map_mask=map_mask,
+                    batch_size=ego.shape[0],
+                    device=ego.device,
+                    dtype=plan.dtype,
+                )
                 final_values, info = planner.layer.forward(planner_inputs)
                 u_opt = final_values["control_variables"].view(-1, 12, 2)
-                ego_traj = bicycle_model(u_opt, ego[:, -1], dt=0.4)
+                ego_traj = kinematic_model(u_opt, ego[:, -1], dt=0.4)
 
                 plan = ego_traj[:, :, :3]   # x, y, theta
                 speed = ego_traj[:, :, 3]   # v
-
-                # Calcular cada residuo en PyTorch para que el gradiente llegue a cost_weights
-                # dt = 0.4
-                # w_acc          = w[:, 0].mean()
-                # w_jerk         = w[:, 1].mean()
-                # w_steer        = w[:, 2].mean()
-                # w_steer_change = w[:, 3].mean()
-                # w_col          = w[:, 4].mean()
-                # w_speed        = w[:, 5].mean()
-
-                # acc    = u_opt[:, :, 0]                            # (B, T)
-                # jerk   = torch.diff(acc,   dim=1) / dt             # (B, T-1)
-                # steer  = u_opt[:, :, 1]                            # (B, T)
-                # ds     = torch.diff(steer, dim=1) / dt             # (B, T-1)
-
-                # speed_violation = torch.clamp(speed - args.max_speed, min=0.0)
-                # speed_reg = speed_violation.pow(2).mean()
-
-                # cost_reg = (
-                #     w_acc * acc.pow(2).mean()
-                #     + w_jerk * jerk.pow(2).mean()
-                #     + w_steer * steer.pow(2).mean()
-                #     + w_steer_change * ds.pow(2).mean()
-                #     + w_speed * speed_reg
-                # )
 
                 imitation_loss = F.smooth_l1_loss(plan[:, :, :2], ground_truth[:, 0, :, :2], reduction='sum')
 
@@ -408,7 +379,7 @@ def valid_epoch(data_loader, predictor, planner, use_planning):
                         ego, neighbors, ground_truth, map_segments, map_mask
     )
 
-                plan_trajs = torch.stack([bicycle_model(plans[:, i], ego[:, -1])[:, :, :3] for i in range(1)], dim=1)
+                plan_trajs = torch.stack([kinematic_model(plans[:, i], ego[:, -1])[:, :, :3] for i in range(1)], dim=1)
                 
                 if args.use_prior:
                      _, pred_loss, kl_loss = VAE_loss(plan_trajs, predictions, ground_truth, weights, mu, logvar, ego_in_pred_loss=not use_planning, beta=1.0, prior_mu=priori_mu, prior_logvar=priori_logvar)
@@ -452,39 +423,44 @@ def valid_epoch(data_loader, predictor, planner, use_planning):
                         "w_collision":    w[:, 4].unsqueeze(1),
                         "w_speed_limit":  w[:, 5].unsqueeze(1),
                         "w_endpoint_goal": w[:, 6].unsqueeze(1),}
+                    
+                    if getattr(planner, "use_map", False):
+                        if map_segments is None or map_mask is None:
+                            raise ValueError("planner.use_map=True requiere map_segments y map_mask")
+
+                        if w.shape[1] < 8:
+                            raise ValueError(
+                                f"El planner con mapa requiere 8 pesos, pero la red produjo {w.shape[1]}."
+                            )
+
+                        planner_inputs["map_segments"] = map_segments.to(
+                            device=plan.device,
+                            dtype=plan.dtype
+                        )
+
+                        planner_inputs["map_mask"] = map_mask.to(
+                            device=plan.device,
+                            dtype=plan.dtype
+                        )
+
+                        planner_inputs["w_obstacle"] = w[:, 7].unsqueeze(1)
+                    
+                    planner_inputs = add_map_inputs_to_planner(
+                        planner_inputs=planner_inputs,
+                        planner=planner,
+                        map_segments=map_segments,
+                        map_mask=map_mask,
+                        batch_size=ego.shape[0],
+                        device=ego.device,
+                        dtype=plan.dtype,
+                    )
 
                     final_values, info = planner.layer.forward(planner_inputs)
                     u_opt = final_values["control_variables"].view(-1, 12, 2)
-                    ego_traj = bicycle_model(u_opt, ego[:, -1], dt=0.4)
+                    ego_traj = kinematic_model(u_opt, ego[:, -1], dt=0.4)
 
                     plan = ego_traj[:, :, :3]   # x, y, theta
                     speed = ego_traj[:, :, 3]   # v
-
-                    # Calcular cada residuo en PyTorch para que el gradiente llegue a cost_weights
-                    # dt = 0.4
-                    # w_acc          = w[:, 0].mean()
-                    # w_jerk         = w[:, 1].mean()
-                    # w_steer        = w[:, 2].mean()
-                    # w_steer_change = w[:, 3].mean()
-                    # w_col          = w[:, 4].mean()
-                    # w_speed        = w[:, 5].mean()
-
-                    # acc    = u_opt[:, :, 0]                            # (B, T)
-                    # jerk   = torch.diff(acc,   dim=1) / dt            # (B, T-1)
-                    # steer  = u_opt[:, :, 1]                           # (B, T)
-                    # ds     = torch.diff(steer, dim=1) / dt            # (B, T-1)
-
-                    
-                    # speed_violation = torch.clamp(speed - args.max_speed, min=0.0)
-                    # speed_reg = speed_violation.pow(2).mean()
-
-                    # cost_reg = (
-                    #     w_acc * acc.pow(2).mean()
-                    #     + w_jerk * jerk.pow(2).mean()
-                    #     + w_steer * steer.pow(2).mean()
-                    #     + w_steer_change * ds.pow(2).mean()
-                    #     + w_speed * speed_reg
-                    # )
 
                     if hasattr(info, "last_err") and info.last_err is not None:
                         plan_cost = info.last_err.mean()
@@ -519,7 +495,7 @@ def valid_epoch(data_loader, predictor, planner, use_planning):
                 else:
                     plans, predictions, scores, cost_function_weights = predictor(ego, neighbors)
 
-                plan_trajs = torch.stack([bicycle_model(plans[:, i], ego[:, -1])[:, :, :2] for i in range(NUM_MODES)], dim=1)
+                plan_trajs = torch.stack([kinematic_model(plans[:, i], ego[:, -1])[:, :, :2] for i in range(NUM_MODES)], dim=1)
 
                 # ego_in_pred_loss=False cuando use_planning: el ego se supervisa via imitation_loss sobre plan optimizado
                 _, pred_loss, score_loss, best_mode = MFMA_loss(plan_trajs, predictions, scores, ground_truth, weights, ego_in_pred_loss=not use_planning)
@@ -560,38 +536,44 @@ def valid_epoch(data_loader, predictor, planner, use_planning):
                         "w_collision":    w[:, 4].unsqueeze(1),
                         "w_speed_limit":  w[:, 5].unsqueeze(1),
                         "w_endpoint_goal": w[:, 6].unsqueeze(1),}
+                    
+                    if getattr(planner, "use_map", False):
+                        if map_segments is None or map_mask is None:
+                            raise ValueError("planner.use_map=True requiere map_segments y map_mask")
+
+                        if w.shape[1] < 8:
+                            raise ValueError(
+                                f"El planner con mapa requiere 8 pesos, pero la red produjo {w.shape[1]}."
+                            )
+
+                        planner_inputs["map_segments"] = map_segments.to(
+                            device=plan.device,
+                            dtype=plan.dtype
+                        )
+
+                        planner_inputs["map_mask"] = map_mask.to(
+                            device=plan.device,
+                            dtype=plan.dtype
+                        )
+
+                        planner_inputs["w_obstacle"] = w[:, 7].unsqueeze(1)
+                    
+                    planner_inputs = add_map_inputs_to_planner(
+                        planner_inputs=planner_inputs,
+                        planner=planner,
+                        map_segments=map_segments,
+                        map_mask=map_mask,
+                        batch_size=ego.shape[0],
+                        device=ego.device,
+                        dtype=plan.dtype,
+                    )
 
                     final_values, info = planner.layer.forward(planner_inputs)
                     u_opt = final_values["control_variables"].view(-1, 12, 2)
-                    ego_traj = bicycle_model(u_opt, ego[:, -1], dt=0.4)
+                    ego_traj = kinematic_model(u_opt, ego[:, -1], dt=0.4)
 
                     plan = ego_traj[:, :, :3]   # x, y, theta
                     speed = ego_traj[:, :, 3]   # v
-
-                    # Calcular cada residuo en PyTorch para que el gradiente llegue a cost_weights
-                    # dt = 0.4
-                    # w_acc          = w[:, 0].mean()
-                    # w_jerk         = w[:, 1].mean()
-                    # w_steer        = w[:, 2].mean()
-                    # w_steer_change = w[:, 3].mean()
-                    # w_col          = w[:, 4].mean()
-                    # w_speed        = w[:, 5].mean()
-
-                    # acc    = u_opt[:, :, 0]                            # (B, T)
-                    # jerk   = torch.diff(acc,   dim=1) / dt            # (B, T-1)
-                    # steer  = u_opt[:, :, 1]                           # (B, T)
-                    # ds     = torch.diff(steer, dim=1) / dt            # (B, T-1)
-                    
-                    # speed_violation = torch.clamp(speed - args.max_speed, min=0.0)
-                    # speed_reg = speed_violation.pow(2).mean()
-
-                    # cost_reg = (
-                    #     w_acc * acc.pow(2).mean()
-                    #     + w_jerk * jerk.pow(2).mean()
-                    #     + w_steer * steer.pow(2).mean()
-                    #     + w_steer_change * ds.pow(2).mean()
-                    #     + w_speed * speed_reg
-                    # )
 
                     plan_cost = info.last_err.mean() if hasattr(info, "last_err") else 0
 
@@ -670,7 +652,16 @@ def model_training():
     if args.use_planning:
         # NOTE (Review MotionPlanner initialization)
         trajectory_len, feature_len = 12, 9
-        planner = MotionPlanner(trajectory_len=trajectory_len, device=args.device, dt = 0.4)
+        planner = MotionPlanner(
+            trajectory_len=trajectory_len,
+            device=args.device,
+            dt=0.4,
+            max_speed=args.max_speed,
+            use_map=args.use_map,
+            map_max_segments=args.map_max_segments,
+            obstacle_margin=args.obstacle_margin,
+            kinematic_model=args.kinematic_model
+        )
     else:
         planner = None
 
@@ -785,31 +776,6 @@ def model_training():
 
         logging.info(f"Model saved in training_log/{args.name}\n")
 
-    # plots
-    # logging.info("=" * 60)
-    # logging.info("Generating training graphs...")
-    # logging.info("=" * 60)
-
-    # try:
-    #     log_csv_path = os.path.join(script_dir, f"training_log/{args.name}/train_log.csv")
-    #     save_dir = os.path.join(script_dir, f"training_log/{args.name}")
-    #     plot_script = os.path.join(script_dir, "plot_training.py")
-    #     result = subprocess.run(
-    #         ["python", plot_script, "--log_path", log_csv_path, "--save_dir", save_dir],
-    #         capture_output=True,
-    #         text=True,
-    #         check=True,
-    #         cwd=script_dir,
-    #     )
-    #     logging.info(f"Graphs saved in: training_log/{args.name}/")
-    #     if result.stdout:
-    #         logging.info(result.stdout)
-    # except subprocess.CalledProcessError as e:
-    #     logging.warning(f"Error al generar gráficas: {e}")
-    #     if e.stderr:
-    #         logging.warning(e.stderr)
-    # except FileNotFoundError:
-    #     logging.warning("No se encontró plot_training.py")
 
     logging.info("=" * 60)
     logging.info("ENTRENAMIENTO COMPLETADO")
@@ -821,6 +787,7 @@ if __name__ == "__main__":
 
     
     parser.add_argument("--name", type=str, help='log name (default: "Exp1")', default="Exp1")
+    parser.add_argument("--kinematic_model",type=str, default="ddr", choices=["ddr", "bicycle"], help="Modelo cinemático del ego: ddr o bicycle")
     parser.add_argument("--predictor", type=str, help="Predictor PredictorVAE", default="Predictor")
     parser.add_argument("--train_set", type=str, help="path to train datasets", required=True)
     parser.add_argument("--valid_set", type=str, help="path to validation datasets", required=True)
@@ -858,8 +825,22 @@ if __name__ == "__main__":
     parser.add_argument("--map_prefilter_margin", type=float, default=1.0, help="Margen extra para el prefiltrado (metros).")
     parser.add_argument("--dataset", type=str, default="eth_ucy", choices=["eth_ucy", "thor_magni"],
     help="Dataset usado para mapear scene_id a nombres de carpetas de mapa.")
+    parser.add_argument(
+        "--obstacle_margin",
+        type=float,
+        default=0.35,
+        help="Distancia mínima deseada contra obstáculos del mapa en el planner."
+    )
+
     args = parser.parse_args()
 
+    if args.kinematic_model == "ddr":
+        kinematic_model = ddr_model
+    elif args.kinematic_model == "bicycle":
+        kinematic_model = bicycle_model
+    else:
+        raise ValueError(f"Modelo cinemático no soportado: {args.kinematic_model}")
+    
     if args.device.startswith("cuda") and torch.cuda.is_available():
         # fuerza el device global a 0 para que Theseus no intente cuda:1
         torch.cuda.set_device(0)

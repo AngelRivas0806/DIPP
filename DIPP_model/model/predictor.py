@@ -242,7 +242,14 @@ class Predictor(nn.Module):
         self.embed_dim      = embed_dim
         self.pedestrian_net = AgentEncoder(embed_dim=self.embed_dim)    # Encoding the history of each agent: ego and neighbors (embed_dim)
         self.agent_agent_net= Agent2Agent(modes=num_modes, tokens_dim=embed_dim) # Inter agent attention module
-        self.plan_net       = PlanDecoder(future_steps=self._future_steps, token_dims=embed_dim, num_modes=num_modes, num_cost_weights=7) # Plan decoder
+        num_cost_weights = 8 if self.use_map else 7
+
+        self.plan_net = PlanDecoder(
+            future_steps=self._future_steps,
+            token_dims=embed_dim,
+            num_modes=num_modes,
+            num_cost_weights=num_cost_weights
+        )
         if self.use_map:
             self.map_encoder = MapEncoder(embed_dim=self.embed_dim)  # espera 8 dims
             self.agent_map_net = Agent2Map(modes=num_modes, tokens_dim=embed_dim)

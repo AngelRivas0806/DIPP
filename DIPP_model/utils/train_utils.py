@@ -30,7 +30,51 @@ def set_seed(CUR_SEED: int):
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
+def print_cost_weights(cost_function_weights, use_map):
+    weights_to_print = cost_function_weights[0].detach().cpu().numpy()
+    np.set_printoptions(precision=4, suppress=True)
 
+    weight_names = [
+        "acc",
+        "jerk",
+        "steer",
+        "steer_change",
+        "collision",
+        "speed_limit",
+        "endpoint_goal",
+    ]
+
+    if use_map:
+        weight_names.append("obstacle")
+
+    print(f"\n{'='*50}")
+    print("Inicio de la Época")
+    print(f"num_cost_weights: {len(weights_to_print)}")
+
+    for name, value in zip(weight_names, weights_to_print):
+        print(f"{name:15s}: {value:.4f}")
+
+    print(f"{'='*50}\n")
+
+def add_map_inputs_to_planner(planner_inputs, planner, map_segments, map_mask, batch_size, device, dtype):
+    """
+    Agrega entradas de mapa al planner solo si planner.use_map=True.
+    """
+    if not getattr(planner, "use_map", False):
+        return planner_inputs
+
+    if map_segments is None or map_mask is None:
+        raise ValueError("planner.use_map=True, pero map_segments/map_mask son None.")
+
+    planner_inputs["map_segments"] = map_segments
+    planner_inputs["map_mask"] = map_mask.float()
+    if "w_obstacle" not in planner_inputs:
+        raise ValueError(
+            "planner.use_map=True requiere w_obstacle aprendible en planner_inputs. "
+            "La red debe producir 8 pesos y debes pasar w[:, 7]."
+        )
+
+    return planner_inputs
 # =========================================================
 # Dataset
 # =========================================================
@@ -528,7 +572,7 @@ def motion_metrics(plan_trajectory, prediction_trajectories, ground_truth_trajec
 def bicycle_model(control: torch.Tensor,
                   current_state: torch.Tensor,
                   dt: Union[torch.Tensor, float] = 0.4,
-                  L: float = 3.089,
+                  L: float = 0.5,
                   max_delta: float = 0.6,
                   max_a: float = 5.0):
     """
@@ -570,3 +614,53 @@ def bicycle_model(control: torch.Tensor,
 
     return torch.stack([x, y, theta, v], dim=-1)
 
+def ddr_model(control: torch.Tensor,
+              current_state: torch.Tensor,
+              dt: Union[torch.Tensor, float] = 0.4,
+              max_a: float = 5.0,
+              max_v: float = 1.5,
+              max_omega: float = 1.5):
+    """
+    Differential Drive Robot model, versión [accel, omega].
+
+    control:
+        (B, T, 2) = [linear_accel, angular_velocity]
+
+    current_state:
+        (B, 6) = [x, y, vx, vy, ax, ay]
+        or
+        (B, 4) = [x, y, theta, v]
+
+    returns:
+        (B, T, 4) = [x, y, theta, v]
+    """
+
+    if not torch.is_tensor(dt):
+        dt = torch.tensor(dt, device=control.device, dtype=control.dtype)
+    else:
+        dt = dt.to(device=control.device, dtype=control.dtype)
+
+    x0 = current_state[:, 0]
+    y0 = current_state[:, 1]
+
+    if current_state.shape[1] >= 6:
+        vx0 = current_state[:, 2]
+        vy0 = current_state[:, 3]
+        theta0 = torch.atan2(vy0, vx0)
+        v0 = torch.hypot(vx0, vy0)
+    else:
+        theta0 = current_state[:, 2]
+        v0 = current_state[:, 3]
+
+    a = control[:, :, 0].clamp(-max_a, max_a)
+    omega = control[:, :, 1].clamp(-max_omega, max_omega)
+
+    v = v0.unsqueeze(1) + torch.cumsum(a * dt, dim=1)
+    v = torch.clamp(v, min=0.0, max=max_v)
+
+    theta = theta0.unsqueeze(1) + torch.cumsum(omega * dt, dim=1)
+
+    x = x0.unsqueeze(1) + torch.cumsum(v * torch.cos(theta) * dt, dim=1)
+    y = y0.unsqueeze(1) + torch.cumsum(v * torch.sin(theta) * dt, dim=1)
+
+    return torch.stack([x, y, theta, v], dim=-1)

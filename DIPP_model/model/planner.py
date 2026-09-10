@@ -1,6 +1,6 @@
 import torch
 import theseus as th
-from utils.train_utils import bicycle_model  
+from utils.train_utils import bicycle_model , ddr_model
 
 # ================================
 # u: (B, 2T) -> control: (B, T, 2)
@@ -23,9 +23,9 @@ def speed_limit_residual(optim_vars, aux_vars):
 
     ego_current_state = current_state[:, 0]
 
-    ego_traj = bicycle_model(control, ego_current_state, dt=dt)
+    ego_traj = model(control, ego_current_state, dt=dt)
 
-    # bicycle_model devuelve [x, y, theta, v]
+    # model devuelve [x, y, theta, v]
     speed = ego_traj[:, :, 3]
 
     speed_violation = torch.clamp(speed - max_speed, min=0.0)
@@ -77,7 +77,7 @@ def collision_avoidance_residual(optim_vars, aux_vars):
 
     ego_current_state = current_state[:, 0]  # (B, 8)
     dt = aux_vars[2].tensor[0]  # dt_var (scalar tensor)
-    ego_traj = bicycle_model(control, ego_current_state, dt=dt)
+    ego_traj = model(control, ego_current_state, dt=dt)
     ego_pos = ego_traj[:, :, :2]             # (B, T, 2)
 
     neighbors_pos = predictions[:, :, :, :2] # (B, K, T, 2)
@@ -100,6 +100,71 @@ def collision_avoidance_residual(optim_vars, aux_vars):
 
     # escala suave (opcional)
     return 0.1 * collision
+
+def obstacle_avoidance_residual(optim_vars, aux_vars):
+    """
+    Penaliza cercanía del ego a obstáculos del mapa.
+
+    aux_vars:
+      0: map_segments     (B, M, 4) segmentos [x1,y1,x2,y2] en ego-frame
+      1: map_mask         (B, M) bool
+      2: current_state    (B, 1+K, state_dim)
+      3: dt               scalar
+      4: obstacle_margin  scalar
+
+    returns:
+      (B, T)
+    """
+    u = optim_vars[0].tensor
+    control, T = _reshape_control(u)
+
+    map_segments = aux_vars[0].tensor           # (B, M, 4)
+    map_mask = aux_vars[1].tensor > 0.5       # (B, M)
+    current_state = aux_vars[2].tensor
+    dt = aux_vars[3].tensor[0]
+    obstacle_margin = aux_vars[4].tensor[0]
+
+    ego_current_state = current_state[:, 0]
+    ego_traj = model(control, ego_current_state, dt=dt)
+    ego_pos = ego_traj[:, :, :2]                # (B, T, 2)
+
+    A = map_segments[:, :, 0:2]                 # (B, M, 2)
+    Bp = map_segments[:, :, 2:4]                # (B, M, 2)
+
+    # Expandir:
+    # P:  (B, T, 1, 2)
+    # A:  (B, 1, M, 2)
+    # Bp: (B, 1, M, 2)
+    P = ego_pos.unsqueeze(2)
+    A = A.unsqueeze(1)
+    Bp = Bp.unsqueeze(1)
+
+    AB = Bp - A
+    AP = P - A
+
+    ab2 = (AB * AB).sum(dim=-1).clamp_min(1e-8)   # (B,1,M)
+    t = (AP * AB).sum(dim=-1) / ab2               # (B,T,M)
+    t = torch.clamp(t, 0.0, 1.0)
+
+    closest = A + t.unsqueeze(-1) * AB            # (B,T,M,2)
+    diff = P - closest
+    dist = torch.sqrt((diff * diff).sum(dim=-1).clamp_min(1e-6))
+
+    # Ignorar segmentos padding
+    dist = torch.where(
+        map_mask.unsqueeze(1).expand_as(dist),
+        dist,
+        torch.ones_like(dist) * 1e4
+    )
+
+    min_dist, _ = torch.min(dist, dim=2)           # (B,T)
+
+    obstacle_violation = torch.clamp(
+        obstacle_margin - min_dist,
+        min=0.0
+    )
+
+    return 0.1 * obstacle_violation
 
 def endpoint_goal_residual(optim_vars, aux_vars):
     """
@@ -124,7 +189,7 @@ def endpoint_goal_residual(optim_vars, aux_vars):
     ego_current_state = current_state[:, 0]  # (B, state_dim)
 
     # Simulamos trayectoria del ego con los controles optimizados
-    ego_traj = bicycle_model(control, ego_current_state, dt=dt)  # (B, T, 4)
+    ego_traj = model(control, ego_current_state, dt=dt)  # (B, T, 4)
 
     # Última posición planeada
     pred_final_pos = ego_traj[:, -1, :2]      # (B, 2)
@@ -153,6 +218,10 @@ def build_objective(
     safety_distance_var: th.Variable,
     max_speed_var: th.Variable,
     vectorize: bool = True,
+    use_map: bool = False,
+    map_segments=None,
+    map_mask=None,
+    obstacle_margin_var=None,
     ):
     T = trajectory_len
     Tm1 = max(T - 1, 1)
@@ -166,6 +235,24 @@ def build_objective(
         name="speed_limit"))
     objective.add(th.AutoDiffCostFunction([control_variables], collision_avoidance_residual, T, weights["collision"], aux_vars=[predictions, current_state, dt_var, safety_distance_var],
         autograd_vectorize=vectorize, name="collision_avoidance"))
+    if use_map:
+        objective.add(
+            th.AutoDiffCostFunction(
+                [control_variables],
+                obstacle_avoidance_residual,
+                T,
+                weights["obstacle"],
+                aux_vars=[
+                    map_segments,
+                    map_mask,
+                    current_state,
+                    dt_var,
+                    obstacle_margin_var,
+                ],
+                autograd_vectorize=vectorize,
+                name="obstacle_avoidance"
+            )
+        )
     objective.add(th.AutoDiffCostFunction([control_variables], endpoint_goal_residual, 2, weights["endpoint_goal"], aux_vars=[gt_trajectory, current_state, dt_var],
             autograd_vectorize=vectorize, name="endpoint_goal"))
 
@@ -185,19 +272,62 @@ class MotionPlanner:
       - collision
       - endpoint_goal
     """
-    def __init__(self, trajectory_len: int, device, test: bool = False, dt: float = 0.4, safety_distance: float = 0.5, max_speed: float = 1.5):
+    def __init__(self, trajectory_len: int, device, test: bool = False, dt: float = 0.4, safety_distance: float = 0.5, max_speed: float = 1.5, use_map: bool = False,
+        map_max_segments: int = 10,
+        obstacle_margin: float = 0.35,
+        kinematic_model: str = "ddr"):
 
+
+        global model
+
+        if kinematic_model == "ddr":
+            model = ddr_model
+        elif kinematic_model == "bicycle":
+            model = bicycle_model
+        else:
+            raise ValueError(
+                f"Unknown kinematic model: {kinematic_model}"
+            )
+        
         self.device = torch.device(device)
 
         if self.device.type == "cuda":
             torch.cuda.set_device(self.device.index or 0)
         self.T = trajectory_len
+        self.use_map = bool(use_map)
+        self.map_max_segments = int(map_max_segments)
+        self.obstacle_margin = float(obstacle_margin)
 
         # Variables
         self.control_variables = th.Vector(dof=trajectory_len * 2, name="control_variables")
         self.predictions = th.Variable(torch.empty(1, 10, trajectory_len, 2), name="predictions")
         self.current_state = th.Variable(torch.empty(1, 11, 6), name="current_state")
         self.gt_trajectory = th.Variable(torch.empty(1, trajectory_len, 2, device=self.device), name="gt_trajectory")
+
+        if self.use_map:
+            self.map_segments = th.Variable(
+                torch.empty(1, self.map_max_segments, 4, device=self.device),
+                name="map_segments"
+            )
+
+            self.map_mask = th.Variable(
+                torch.empty(
+                    1,
+                    self.map_max_segments,
+                    dtype=torch.float32,
+                    device=self.device
+                ),
+                name="map_mask"
+            )
+
+            self.obstacle_margin_var = th.Variable(
+                torch.tensor([obstacle_margin], dtype=torch.float32, device=self.device),
+                name="obstacle_margin"
+            )
+        else:
+            self.map_segments = None
+            self.map_mask = None
+            self.obstacle_margin_var = None
 
         # Aux scalars as Variables
         self.dt_var = th.Variable(torch.tensor([dt]), name="dt")
@@ -214,6 +344,9 @@ class MotionPlanner:
             "speed_limit":  th.Variable(torch.rand(1), name="w_speed_limit"),
             "endpoint_goal": th.Variable(torch.rand(1), name="w_endpoint_goal"),
         }
+        if self.use_map:
+            self.cost_weights_vars["obstacle"] = th.Variable(torch.rand(1), name="w_obstacle")
+
         self.cost_weights = {k: th.ScaleCostWeight(v) for k, v in self.cost_weights_vars.items()}
 
         # Objective
@@ -231,6 +364,10 @@ class MotionPlanner:
             safety_distance_var=self.safety_distance_var,
             max_speed_var=self.max_speed_var,
             vectorize=False,
+            use_map=self.use_map,
+            map_segments=self.map_segments,
+            map_mask=self.map_mask,
+            obstacle_margin_var=self.obstacle_margin_var,
         )
 
         # Optimizer

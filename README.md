@@ -9,11 +9,17 @@ This repo is a fork of the original repo based in the following paper:
 And it is adapted from the context of autonomous vehicles to that of a mobile robot among pedestrians.
 
 ## 1. Dataset
-Download both dataset; ETH-UCY and THOR-Magni (Scenario 3)
 
-LINK TO DRIVE. (We share a link to drive with the maps and dates already preprocessed).
+if you want to preprocess the data yourself, download both datasets; ETH-UCY and THOR-Magni (Scenario 3)
+and use 3.1
 
-However, if you want to preprocess the data yourself, use 3.1 
+LINK ------------------. 
+
+However, we share a link to drive with the maps and dates already preprocessed.
+
+https://drive.google.com/drive/folders/1Bf2ZwVq3aufS4Lj2NB7uTw7OBVZCp2r1?usp=sharing
+
+In this case skip 3.1. You need to save the datesets in DIPP/DIPP_model and mapas in DIPP/
 
 
 ## 2. Installation
@@ -56,11 +62,13 @@ python process_eth_ucy.py \
   --neighbor_radius 7.0
 
 ```
-Posteriormente si quieres visualizar tus datos ejecuta: y agrega --show_obstacles si quieres visualizar mapa
+Posteriormente si quieres visualizar tus datos ejecuta: y agrega --show_obstacles si quieres visualizar mapa and add --hist to download a histogram plot. You can visualize train, val, or test sets. 
+
+For example:
 ```shell
-python vis.py --npz DIPP_model/data/train/data.npz --random --ego_frame --rotate
+python vis.py --npz DIPP_model/data/eth-ucy/train/data.npz --random --ego_frame --rotate
 ```
-### 3.2 DIPP_model train (Whitout planning)
+### 3.2 DIPP_model train (Without planning)
 If you want to use planning module use the flag --use_planning, in another case omit it.
 If you want to use maps use the flag --use_map, in another case omit it.
 
@@ -79,9 +87,9 @@ python DIPP_model/train.py \
 
 
 ### 3.4 Test and Visualization
-If you are realizing the train without planning so you should not use the flag --use_planning, in another case use it.
+If you are realizing the train without planning so you should not use the flag --use_planning, in another case use it. Same for maps.
 
-Also used tha same predictor you used for training.
+Also used the same predictor you used for training.
 
 ```shell
 python DIPP_model/test_eth_ucy.py \

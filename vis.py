@@ -292,11 +292,19 @@ def plot_sample(
         plt.show()
         plt.close()
 
-def print_pedestrian_histogram(data, scene_names=None):
+def print_pedestrian_histogram(
+    data,
+    scene_names=None,
+    save_path="pedestrian_histogram.png",
+    dataset_name=""
+):
     """
-    Imprime histograma del número de peatones/vecinos válidos por muestra.
+    Imprime y guarda el histograma del número de peatones/vecinos
+    válidos por muestra.
+
     Usa neighbors[..., 6] como bandera de presencia.
     """
+
     if "neighbors" not in data:
         print("[ERROR] El .npz no tiene key 'neighbors'.")
         return
@@ -307,9 +315,9 @@ def print_pedestrian_histogram(data, scene_names=None):
         print(f"[ERROR] neighbors tiene forma inesperada: {neighbors.shape}")
         return
 
-    # Vecino válido si aparece al menos una vez en la ventana observada
-    valid_neighbors = neighbors[:, :, :, 6].sum(axis=2) > 0  # (N, K)
-    num_peds = valid_neighbors.sum(axis=1).astype(np.int64)  # (N,)
+    # Vecino válido si aparece al menos una vez
+    valid_neighbors = neighbors[:, :, :, 6].sum(axis=2) > 0
+    num_peds = valid_neighbors.sum(axis=1).astype(np.int64)
 
     values, counts = np.unique(num_peds, return_counts=True)
 
@@ -324,7 +332,53 @@ def print_pedestrian_histogram(data, scene_names=None):
 
     for v, c in zip(values, counts):
         pct = 100.0 * c / len(num_peds)
-        print(f"{int(v):2d} peatones: {int(c):7d} muestras ({pct:6.2f}%)")
+        print(
+            f"{int(v):2d} peatones: "
+            f"{int(c):7d} muestras ({pct:6.2f}%)"
+        )
+
+    # =========================================================
+    # Histograma gráfico global
+    # =========================================================
+
+    plt.figure(figsize=(10, 6))
+
+    plt.bar(values, counts, color="#7FC8C8")
+
+    plt.xlabel("Número de peatones")
+    plt.ylabel("Número de muestras")
+    plt.title(f"Distribución del número de peatones por muestra\nLeave_one_out: {dataset_name}")
+
+    plt.xticks(values)
+    plt.grid(axis="y", alpha=0.2)
+
+    # Número exacto encima de cada barra
+    for v, c in zip(values, counts):
+        plt.text(
+            v,
+            c,
+            str(int(c)),
+            ha="center",
+            va="bottom"
+        )
+
+    plt.tight_layout()
+
+    os.makedirs(os.path.dirname(save_path) or ".", exist_ok=True)
+
+    plt.savefig(
+        save_path,
+        dpi=160,
+        bbox_inches="tight"
+    )
+
+    plt.close()
+
+    print(f"\nHistograma guardado en: {save_path}")
+
+    # =========================================================
+    # Estadísticas por escena
+    # =========================================================
 
     if "scene_id" not in data:
         return
@@ -337,6 +391,7 @@ def print_pedestrian_histogram(data, scene_names=None):
     print("================================")
 
     for sid in scenes_present:
+
         idxs = np.where(scene_ids == sid)[0]
         nums = num_peds[idxs]
 
@@ -356,12 +411,16 @@ def print_pedestrian_histogram(data, scene_names=None):
 
         for v, c in zip(vals, cnts):
             pct = 100.0 * c / len(nums)
-            print(f"  {int(v):2d} peatones: {int(c):7d} muestras ({pct:6.2f}%)")
+
+            print(
+                f"  {int(v):2d} peatones: "
+                f"{int(c):7d} muestras ({pct:6.2f}%)"
+            )
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--npz", required=True)
     ap.add_argument("--seed", type=int, default=None)
-    ap.add_argument("--num_save", type=int, default=40, help="Total de imágenes a guardar")
+    ap.add_argument("--num_save", type=int, default=20, help="Total de imágenes a guardar")
     ap.add_argument("--out_dir", type=str, default="vis_out", help="Carpeta destino")
     ap.add_argument("--per_scene", type=int, default=None,
                     help="Cuántas por escena. Si no lo pones, se reparte automáticamente.")
@@ -373,7 +432,7 @@ def main():
     help="Dataset para cargar nombres de escenas y mapas."
 )
     ap.add_argument(
-        "--print_ped_hist",
+        "--hist",
         action="store_true",
         help="Imprime histograma del número de peatones por muestra y termina."
     )
@@ -381,7 +440,7 @@ def main():
     ap.add_argument("--rotate", action="store_true")
 
     ap.add_argument("--show_obstacles", action="store_true")
-    ap.add_argument("--map_root", type=str, default=None)
+    ap.add_argument("--map_root", type=str, default="mapa")
     ap.add_argument("--view_all_obstacles", action="store_true")
 
     ap.add_argument("--fig_w", type=float, default=24.0)
@@ -390,18 +449,41 @@ def main():
 
     args = ap.parse_args()
 
+    leave_one_out_name = os.path.basename(
+        os.path.dirname(
+            os.path.dirname(args.npz)
+        )
+    )
+    hist_title = leave_one_out_name.replace("_", " ").upper()
+
     scene_names = get_scene_names(args.dataset)
     print("Scene names:")
     for sid, name in enumerate(scene_names):
         print(f"  {sid}: {name}")
 
+    if args.dataset == "eth_ucy":
+        dataset_title = hist_title
+    elif args.dataset == "thor_magni":
+        dataset_title = "THOR-MAGNI"
+    else:
+        dataset_title = args.dataset
+
     data = print_npz_info(args.npz)
     if "ego" not in data or data["ego"].shape[0] == 0:
         print("No samples in this file.")
         return
-    if args.print_ped_hist:
-        print_pedestrian_histogram(data, scene_names=scene_names)
-        return
+    if args.hist:
+        hist_path = os.path.join(
+            args.out_dir,
+            "pedestrian_histogram.png"
+        )
+
+        print_pedestrian_histogram(
+            data,
+            scene_names=scene_names,
+            save_path=hist_path,
+            dataset_name=dataset_title
+        )
 
     obstacle_cache = None
     if args.show_obstacles:

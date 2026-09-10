@@ -4,6 +4,8 @@ import argparse
 import numpy as np
 import os
 import logging
+import subprocess
+import sys
 from tqdm import tqdm
 from torch.utils.data import DataLoader
 
@@ -11,7 +13,7 @@ from model.predictorvae import PredictorVAE
 from model.predictor import Predictor
 from model.planner import MotionPlanner
 
-from utils.train_utils import DrivingData, bicycle_model, select_future
+from utils.train_utils import *
 from utils.visualization import save_visualizations_from_samples
 import warnings
 
@@ -239,6 +241,48 @@ def compute_joint_scene_error(plan_trajs, predictions_all, ground_truth):
 # =========================================================
 # Batch runners
 # =========================================================
+def get_cost_weight_names(use_map):
+    names = [
+        "acc",
+        "jerk",
+        "steer",
+        "steer_change",
+        "collision",
+        "speed_limit",
+        "endpoint_goal",
+    ]
+
+    if use_map:
+        names.append("obstacle")
+
+    return names
+
+
+def log_cost_weights_test(cost_weights, use_map, prefix="TEST"):
+    """
+    Imprime pesos de costo en test.
+    Acepta:
+      (B, C)
+      (B, K, C)
+    """
+    w = cost_weights
+
+    if w.dim() == 3:
+        w = w[:, 0]
+
+    w0 = w[0].detach().cpu().numpy()
+    names = get_cost_weight_names(use_map)
+
+    logging.info("=" * 60)
+    logging.info(f"{prefix} COST WEIGHTS")
+    logging.info(f"num_cost_weights: {len(w0)}")
+
+    for name, value in zip(names, w0):
+        logging.info(f"  {name:15s}: {value:.6f}")
+
+    logging.info("=" * 60)
+
+    return w0.tolist()
 
 @torch.no_grad()
 def run_batch_standard(model, ego, neighbors, ground_truth=None,
@@ -271,7 +315,7 @@ def run_batch_standard(model, ego, neighbors, ground_truth=None,
     predictions_all = align_neighbor_predictions_all(predictions_all, num_neighbors_expected)
 
     plan_trajs = torch.stack(
-        [bicycle_model(plans[:, k], ego[:, -1])[:, :, :3] for k in range(num_modes)],
+        [kinematic_model(plans[:, k], ego[:, -1])[:, :, :3] for k in range(num_modes)],
         dim=1
     )  # (B,K,T,3)
 
@@ -422,7 +466,7 @@ def run_batch_vae(
 
     # ---- Convert controls to trajectories ----
     plan_trajs = torch.stack(
-        [bicycle_model(plans[:, k], ego[:, -1])[:, :, :3] for k in range(num_modes)],
+        [kinematic_model(plans[:, k], ego[:, -1])[:, :, :3] for k in range(num_modes)],
         dim=1
     )  # (B,K,T,3)
 
@@ -451,11 +495,13 @@ def run_batch_vae(
 def apply_planning_single(
     plan_control_init,          # (B,T,2)
     prediction_init,            # (B,N,T,2)
-    cost_function_weights_init, # (B,5)
+    cost_function_weights_init, # (B,7)
     ego,
     current_state,
     planner,
-    T=12
+    T=12,
+    map_segments=None,
+    map_mask=None,
 ):
     """
     Corre Theseus UNA vez con una inicialización (plan_control_init) y un set de predicciones (prediction_init).
@@ -473,12 +519,25 @@ def apply_planning_single(
         "w_steer_change": cost_function_weights_init[:, 3].unsqueeze(1),
         "w_collision": cost_function_weights_init[:, 4].unsqueeze(1),
         "w_speed_limit":  cost_function_weights_init[:, 5].unsqueeze(1),
+        "w_endpoint_goal": cost_function_weights_init[:, 6].unsqueeze(1)
     }
+    if getattr(planner, "use_map", False):
+        if map_segments is None or map_mask is None:
+            raise ValueError("planner.use_map=True requiere map_segments y map_mask")
+
+        planner_inputs["map_segments"] = map_segments
+        planner_inputs["map_mask"] = map_mask.float()
+        if cost_function_weights_init.shape[1] < 8:
+            raise ValueError(
+                f"El planner con mapa requiere 8 pesos, pero la red produjo {cost_function_weights_init.shape[1]}."
+            )
+
+        planner_inputs["w_obstacle"] = cost_function_weights_init[:, 7].unsqueeze(1)
 
     final_values, info = planner.layer.forward(planner_inputs)
     refined_control = final_values["control_variables"].view(B, T, 2)
 
-    refined_plan_traj = bicycle_model(refined_control, ego[:, -1], dt=0.4)[:, :, :3]  # (B,T,3)
+    refined_plan_traj = kinematic_model(refined_control, ego[:, -1], dt=0.4)[:, :, :3]  # (B,T,3)
     return refined_plan_traj, refined_control
 
 
@@ -674,6 +733,7 @@ def evaluate_model_standard(
     ego_ades, ego_fdes = [], []
     neighbor_ades, neighbor_fdes = [], []
     vis_samples = []
+    cost_weights_logged = None
 
     vis_candidate_indices = set()
     if save_vis and raw_dataset is not None:
@@ -707,6 +767,12 @@ def evaluate_model_standard(
             map_mask=map_mask,
             return_attn=save_attn,
             )
+        if batch_idx == 0:
+            cost_weights_logged = log_cost_weights_test(
+                model_out["cost_function_weights"],
+                use_map=getattr(model, "use_map", False),
+                prefix="STANDARD TEST"
+            )
         # Elegir modo final: argmax de scores
         batch_ids = torch.arange(ego.shape[0], device=device)
         best_mode_idx = torch.argmax(model_out["scores"], dim=1)  # (B,)
@@ -736,7 +802,9 @@ def evaluate_model_standard(
                 ego=ego,
                 current_state=current_state,
                 planner=planner,
-                T=12
+                T=12,
+                map_segments=map_segments,
+                map_mask=map_mask,
             )
 
         # =========================
@@ -846,6 +914,7 @@ def evaluate_model_standard(
         "num_samples": len(ego_ades),
         "num_neighbors_evaluated": len(neighbor_ades),
         "vis_samples": vis_samples,
+        "cost_weights": cost_weights_logged,
     }
 
 
@@ -879,6 +948,7 @@ def evaluate_model_vae(
     ego_ades, ego_fdes = [], []
     neighbor_ades, neighbor_fdes = [], []
     vis_samples = []
+    cost_weights_logged = None
 
     vis_candidate_indices = set()
     if save_vis and raw_dataset is not None:
@@ -924,6 +994,12 @@ def evaluate_model_vae(
                 ground_truth=ground_truth,
                 selection_mode=vae_select_mode
             )
+        if batch_idx == 0:
+            cost_weights_logged = log_cost_weights_test(
+                weights_init,
+                use_map=getattr(model, "use_map", False),
+                prefix="VAE TEST"
+            )
 
         # 3) Planner: UNA sola optimización (si use_planning)
         if use_planning and planner is not None:
@@ -934,11 +1010,13 @@ def evaluate_model_vae(
                 ego=ego,
                 current_state=current_state,
                 planner=planner,
-                T=12
+                T=12,
+                map_segments=map_segments,
+                map_mask=map_mask,
             )
         else:
             final_control = plan_control_init
-            final_plan_traj = bicycle_model(final_control, ego[:, -1])[:, :, :3]
+            final_plan_traj = kinematic_model(final_control, ego[:, -1])[:, :, :3]
 
         final_prediction = prediction_init  # vecinos (seleccionados o promedio)
 
@@ -1128,6 +1206,7 @@ def evaluate_model_vae(
         "num_samples": len(ego_ades),
         "num_neighbors_evaluated": len(neighbor_ades),
         "vis_samples": vis_samples,
+        "cost_weights": cost_weights_logged,
     }
 
 
@@ -1148,6 +1227,7 @@ def main():
     parser.add_argument("--predictor", type=str, default="Predictor", choices=["Predictor", "PredictorVAE"])
     parser.add_argument("--save_vis", action="store_true", help="Guardar imágenes de visualización")
     parser.add_argument("--max_speed", type=float, default=1, help="Velocidad maxima permitida para el ego en m/s")
+    parser.add_argument("--kinematic_model", type=str, default="ddr", choices=["ddr", "bicycle"], help="Modelo cinemático del ego: ddr o bicycle")
 
     # VAE
     parser.add_argument("--vae_num_samples", type=int, default=5, help="Número de muestras z para PredictorVAE en inferencia")
@@ -1161,6 +1241,13 @@ def main():
     parser.add_argument("--map_radius", type=float, default=7.0)
     parser.add_argument("--map_max_segments", type=int, default=64)
     parser.add_argument("--map_prefilter_margin", type=float, default=1.0)
+    parser.add_argument(
+        "--obstacle_margin",
+        type=float,
+        default=0.35,
+        help="Distancia mínima deseada contra obstáculos del mapa en el planner."
+    )
+
 
     parser.add_argument(
     "--dataset",
@@ -1172,8 +1259,19 @@ def main():
 
     # Interpretation
     parser.add_argument("--save_attn", action="store_true", help="Guardar/usar pesos de atención agente->segmento (solo ego) para visualización.")
-    args = parser.parse_args()
 
+
+    args = parser.parse_args()
+    global kinematic_model
+
+    if args.kinematic_model == "ddr":
+        kinematic_model = ddr_model
+    elif args.kinematic_model == "bicycle":
+        kinematic_model = bicycle_model
+    else:
+        raise ValueError(
+            f"Modelo cinemático no soportado: {args.kinematic_model}"
+        )
 
     log_path = f"./testing_log/{args.name}/"
     os.makedirs(log_path, exist_ok=True)
@@ -1230,7 +1328,10 @@ def main():
     if args.use_planning:
         logging.info("Setting up planner...")
         # IMPORTANT: usa dt=0.4 para ETH/UCY (tu dataset)
-        planner = MotionPlanner(12, args.device, test=True, dt=0.4, safety_distance=0.5, max_speed=args.max_speed)
+        planner = MotionPlanner(12, args.device, test=True, dt=0.4, safety_distance=0.5, max_speed=args.max_speed, use_map=args.use_map,
+                    map_max_segments=args.map_max_segments,
+                    obstacle_margin=args.obstacle_margin,
+                    kinematic_model=args.kinematic_model)
         logging.info("Planner ready!")
 
     logging.info("Loading test data...")
@@ -1302,6 +1403,18 @@ def main():
     logging.info(f"  Steering Change:  {results['steering_change']:.4f}")
     logging.info(f"  Collision:        {results['collision']:.4f}")
     logging.info(f"  Collision Rate:   {results['collision_rate']:.4f}")
+    if results.get("cost_weights", None) is not None:
+        logging.info("=" * 60)
+        logging.info("FINAL COST WEIGHTS")
+
+        weight_names = get_cost_weight_names(args.use_map)
+
+        for name, value in zip(weight_names, results["cost_weights"]):
+            logging.info(f"  {name:15s}: {value:.6f}")
+
+        logging.info("=" * 60)
+    else:
+        logging.warning("No cost_weights found in results.")
 
     results_file = f"{log_path}/results.txt"
     with open(results_file, "w") as f:
@@ -1331,6 +1444,13 @@ def main():
         f.write(f"Steering Change: {results['steering_change']:.4f}\n")
         f.write(f"Collision: {results['collision']:.4f}\n")
         f.write(f"Collision Rate: {results['collision_rate']:.4f}\n")
+        if results.get("cost_weights", None) is not None:
+            f.write("\nCost weights:\n")
+
+            weight_names = get_cost_weight_names(args.use_map)
+
+            for name, value in zip(weight_names, results["cost_weights"]):
+                f.write(f"{name}: {value:.6f}\n")
 
     logging.info(f"Results saved to: {results_file}")
 
