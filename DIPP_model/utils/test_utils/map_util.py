@@ -70,6 +70,131 @@ def load_obstacles_polylines(map_root: str, dataset: str = "eth_ucy") -> Dict[in
 
     return scene_polys
 
+def point_on_segment(
+    point: np.ndarray,
+    a: np.ndarray,
+    b: np.ndarray,
+    eps: float = 1e-6
+) -> bool:
+    """
+    True si point está sobre el segmento a-b.
+    Maneja correctamente segmentos degenerados (a == b).
+    """
+    p = np.asarray(point, dtype=np.float64)
+    a = np.asarray(a, dtype=np.float64)
+    b = np.asarray(b, dtype=np.float64)
+
+    ab = b - a
+    ap = p - a
+
+    ab2 = np.dot(ab, ab)
+
+    # Segmento degenerado: a y b son prácticamente el mismo punto
+    if ab2 < eps**2:
+        return np.linalg.norm(p - a) <= eps
+
+    cross = ab[0] * ap[1] - ab[1] * ap[0]
+
+    if abs(cross) > eps:
+        return False
+
+    dot = np.dot(ap, ab)
+
+    if dot < -eps:
+        return False
+
+    if dot > ab2 + eps:
+        return False
+
+    return True
+
+
+def point_in_polygon(
+    point: np.ndarray,
+    polygon: np.ndarray,
+    include_boundary: bool = True
+) -> bool:
+    """
+    Verifica si un punto (x,y) está dentro de un polígono.
+
+    point:
+        (2,)
+
+    polygon:
+        (N,2)
+
+    El polígono se considera cerrado implícitamente:
+    último vértice -> primer vértice.
+    """
+    polygon = np.asarray(polygon, dtype=np.float64)
+    point = np.asarray(point, dtype=np.float64)
+
+    if polygon.ndim != 2 or polygon.shape[0] < 3:
+        return False
+
+    # Si obstacles.txt ya repite el primer vértice al final,
+    # eliminar el duplicado porque nosotros cerramos el polígono implícitamente.
+    if (
+        polygon.shape[0] >= 2
+        and np.linalg.norm(polygon[0] - polygon[-1]) < 1e-6
+    ):
+        polygon = polygon[:-1]
+
+    if polygon.shape[0] < 3:
+        return False
+
+    x, y = point
+
+    inside = False
+    n = polygon.shape[0]
+
+    for i in range(n):
+        j = (i + 1) % n
+
+        a = polygon[i]
+        b = polygon[j]
+
+        if include_boundary and point_on_segment(point, a, b):
+            return True
+
+        xi, yi = a
+        xj, yj = b
+
+        intersects = (
+            ((yi > y) != (yj > y))
+            and
+            (
+                x
+                <
+                (xj - xi) * (y - yi)
+                / ((yj - yi) + 1e-12)
+                + xi
+            )
+        )
+
+        if intersects:
+            inside = not inside
+
+    return inside
+
+def point_in_any_polygon(
+    point: np.ndarray,
+    polygons: List[np.ndarray],
+    include_boundary: bool = True
+) -> bool:
+    """
+    True si el punto cae dentro o sobre el borde
+    de cualquiera de los polígonos.
+    """
+    for polygon in polygons:
+        if point_in_polygon(
+            point,
+            polygon,
+            include_boundary=include_boundary
+        ):
+            return True
+
+    return False
 
 def polylines_to_segments(polys: List[np.ndarray]) -> np.ndarray:
     """

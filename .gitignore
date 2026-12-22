@@ -1,8 +1,14 @@
 *.pyc
+__pycache__/
+*.pyo
 *.npz
 *.png
 *.pth
 *_log/*
+/datasets/
+/comandos.md
+wandb/
 environment.yml
 proof.py
 process_map.py
+AGENTS.md

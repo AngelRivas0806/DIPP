@@ -579,6 +579,16 @@ def main() -> None:
 
     p.add_argument("--use_original_frame_id", action="store_true", help="Usa frame_id original 1,41,81,... En ese caso usa frame_step=40")
     p.add_argument("--debug_counts", action="store_true")
+    p.add_argument(
+        "--condition",
+        type=str,
+        default="all",
+        choices=["all", "ddr", "omni"],
+        help=(
+            "Filtra la condición de Scenario 3: "
+            "ddr=SC3A, omni=SC3B, all=ambas."
+        ),
+    )
 
     p.add_argument("--split", action="store_true")
     p.add_argument("--split_by_scene", action="store_true", help="Split por escenas/días, no por muestras")
@@ -606,6 +616,53 @@ def main() -> None:
     csvs = find_csvs(args.thor_dir)
     if not csvs:
         raise FileNotFoundError(f"No encontré CSVs en {args.thor_dir}")
+    
+    # ============================================================
+    # Filtrar condición de conducción
+    # ============================================================
+
+    if args.condition == "ddr":
+
+        csvs = [
+            p for p in csvs
+            if re.search(
+                r"_SC\d+A_R\d+",
+                os.path.basename(p),
+                re.IGNORECASE,
+            )
+        ]
+
+    elif args.condition == "omni":
+
+        csvs = [
+            p for p in csvs
+            if re.search(
+                r"_SC\d+B_R\d+",
+                os.path.basename(p),
+                re.IGNORECASE,
+            )
+        ]
+
+    elif args.condition != "all":
+
+        raise ValueError(
+            f"Condición no soportada: {args.condition}"
+        )
+
+
+    print(
+        f"\n[INFO] condition={args.condition}"
+    )
+
+    print(
+        f"[INFO] CSVs seleccionados={len(csvs)}"
+    )
+
+    for pth in csvs:
+        print(
+            "  ",
+            os.path.basename(pth)
+        )
 
     scene_to_id: Dict[str, int] = {name: i for i, name in enumerate(THOR_MAGNI_SCENE_ORDER)}
     parts = []

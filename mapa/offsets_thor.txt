@@ -1,0 +1,141 @@
+THOR-MAGNI SC3 - OFFSETS FINALES DE MAPA
+========================================
+
+Convención:
+  +X = derecha
+  -X = izquierda
+  +Y = arriba
+  -Y = abajo
+
+Los offsets están expresados en metros.
+
+Mapa base:
+  obstacles_base_SC3.txt
+
+--------------------------------------------------
+THOR_MAGNI_120522_SC3
+--------------------------------------------------
+
+GLOBAL MAP OFFSET:
+  dx = +0.20
+  dy =  0.00
+
+LOCAL OBSTACLE OFFSETS:
+  O2:
+    dx = +0.60
+    dy = -0.30
+
+  O3:
+    dx = +0.20
+    dy = -0.45
+
+FINAL OFFSET RESPECTO AL MAPA BASE:
+  O2:
+    dx = +0.80
+    dy = -0.30
+
+  O3:
+    dx = +0.40
+    dy = -0.45
+
+
+--------------------------------------------------
+THOR_MAGNI_130522_SC3
+--------------------------------------------------
+
+GLOBAL MAP OFFSET:
+  dx = 0.00
+  dy = 0.00
+
+LOCAL OBSTACLE OFFSETS:
+  O2:
+    dx = +0.80
+    dy = -0.50
+
+  O3:
+    dx = +0.25
+    dy = -0.35
+
+FINAL OFFSET RESPECTO AL MAPA BASE:
+  O2:
+    dx = +0.80
+    dy = -0.50
+
+  O3:
+    dx = +0.25
+    dy = -0.35
+
+
+--------------------------------------------------
+THOR_MAGNI_170522_SC3
+--------------------------------------------------
+
+GLOBAL MAP OFFSET:
+  dx = +0.20
+  dy =  0.00
+
+LOCAL OBSTACLE OFFSETS:
+  O2:
+    dx =  0.00
+    dy =  0.00
+
+  O3:
+    dx = -0.15
+    dy = -0.55
+
+FINAL OFFSET RESPECTO AL MAPA BASE:
+  O2:
+    dx = +0.20
+    dy =  0.00
+
+  O3:
+    dx = +0.05
+    dy = -0.55
+
+
+--------------------------------------------------
+THOR_MAGNI_180522_SC3
+--------------------------------------------------
+
+GLOBAL MAP OFFSET:
+  dx = +0.20
+  dy =  0.00
+
+LOCAL OBSTACLE OFFSETS:
+  O2:
+    dx =  0.00
+    dy = -0.05
+
+  O3:
+    dx = -0.20
+    dy = -0.60
+
+FINAL OFFSET RESPECTO AL MAPA BASE:
+  O2:
+    dx = +0.20
+    dy = -0.05
+
+  O3:
+    dx =  0.00
+    dy = -0.60
+
+
+========================================
+VALIDACIÓN FINAL
+========================================
+
+120522:
+  Trajectory collision rate = 0.006042
+  Point collision rate      = 0.000839
+
+130522:
+  Trajectory collision rate = 0.004191
+  Point collision rate      = 0.000349
+
+170522:
+  Trajectory collision rate = 0.004105
+  Point collision rate      = 0.000479
+
+180522:
+  Trajectory collision rate = 0.005335
+  Point collision rate      = 0.000445

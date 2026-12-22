@@ -1,0 +1,11 @@
+scene,step,sample_idx,center_frame,ego_pid,neighbors,raw_pedestrians,considered,missing,coverage,category
+ucy-zara02,10,7,150,1,2,3,3,0,1.0,simple
+ucy-zara02,10,869,3830,44,1,2,2,0,1.0,simple
+ucy-zara02,10,874,3880,44,1,2,2,0,1.0,simple
+ucy-zara02,10,592,2150,41,4,6,5,1,0.8333333333333334,moderate
+ucy-zara02,10,902,4160,44,4,5,5,0,1.0,moderate
+ucy-zara02,10,907,4210,44,4,5,5,0,1.0,moderate
+ucy-zara02,10,5209,9830,169,3,4,4,0,1.0,moderate
+ucy-zara02,10,1824,8970,69,9,10,10,0,1.0,crowded
+ucy-zara02,10,1856,9290,69,10,11,11,0,1.0,crowded
+ucy-zara02,10,5708,10020,186,8,9,9,0,1.0,crowded

@@ -38,13 +38,23 @@ conda activate DIPP
 Install the [Theseus library](https://github.com/facebookresearch/theseus), follow the guidelines.
 
 ## 3. Usage
-We have implemented two models:
+## Model flags
 
-The first one: We used a determinisitc and multimodal architecture like the one used in the original DIPP.
+Choose the predictor and task with these flags in both training and test:
 
-The second one: A generative model that handles uncertainty better. 
+- **Predictor:** `--predictor Predictor` (this is the default).
+- **PredictorVAE:** `--predictor PredictorVAE`.
+- **Task:** `--task prediction`, `--task vanilla`, or `--task joint`.
+- **Ego kinematics for Vanilla/Joint:** `--kinematic_model ddr` (the default).
 
-Both implementations support training with different combinations for ablation studies. You can configure the flags according to your needs; by default, we use maps and the planning module.
+For PredictorVAE, training and test have additional options:
+
+- **Learned prior:** add `--use_prior` during training and pass `--vae_prior learned` during test. Otherwise use the fixed prior with `--vae_prior fixed`.
+- **Number of test samples:** `--vae_num_samples 20`.
+- **Sample selection at test:** `--vae_select_mode mean_of_k` (default) or `first`. `best_of_k` is an oracle option because it chooses using ground truth.
+- **Scene pooling during training:** `--vae_pooling gmp` (default) or `--vae_pooling gap`.
+
+For Vanilla and Joint, add `--use_planning` to enable planning and `--use_map` to enable map inputs. Prediction does not use either option.
 
 You can download the pre-processed data and maps here. (skip section 3.1)
 
@@ -68,40 +78,120 @@ For example:
 ```shell
 python vis.py --npz DIPP_model/data/eth-ucy/train/data.npz --random --ego_frame --rotate
 ```
-### 3.2 DIPP_model train (Without planning)
-If you want to use planning module use the flag --use_planning, in another case omit it.
-If you want to use maps use the flag --use_map, in another case omit it.
+Los siguientes ejemplos usan `Predictor` y datos ETH/UCY en `step10`. Ejecútalos desde la raíz del repositorio. La única flag `--all_scenes` procesa todas las escenas disponibles para la tarea: Prediction recorre las cinco escenas ETH/UCY, y Vanilla/Joint recorren ETH/UCY y THOR-MAGNI. Para Vanilla y Joint se activa planificación y mapa tanto en entrenamiento como en test; mantén esas flags iguales entre ambas etapas. Al usar `--use_map`, el test dibuja automáticamente el radio del mapa en las visualizaciones.
 
-And if you want to train with the predictorVAE use the flag -- predictor PredictorVAE.
+### 3.2 Prediction
 
- To use the standard predictor use the flag --predictor Predictor or simply omit it.
-```shell
+Prediction predice a todos los peatones y no utiliza planner ni mapa.
+
+**Entrenamiento (10 épocas):**
+
+```bash
 python DIPP_model/train.py \
-  --name Exp1_noplan \
-  --train_set DIPP_model/data/train/data.npz \
-  --valid_set DIPP_model/data/val/data.npz \
-  --device cuda \
+  --name prediction_step10 \
+  --task prediction \
+  --predictor Predictor \
+  --train_set DIPP_model/data/data_prediction/step10/eth-hotel/train/data.npz \
+  --valid_set DIPP_model/data/data_prediction/step10/eth-hotel/val/data.npz \
+  --pretrain_epochs 2 \
+  --train_epochs 10 \
   --batch_size 32 \
-  --train_epochs 10
+  --all_scenes
 ```
 
+**Test con visualizaciones de trayectorias y video ETH/UCY:**
 
-### 3.4 Test and Visualization
-If you are realizing the train without planning so you should not use the flag --use_planning, in another case use it. Same for maps.
+```bash
+python DIPP_model/test.py \
+  --model_path DIPP_model/training_log/prediction_step10_all_scenes \
+  --test_set DIPP_model/data/data_prediction/step10/eth-hotel/test/data.npz \
+  --name prediction_step10_test \
+  --task prediction \
+  --predictor Predictor \
+  --all_scenes \
+  --vis_mode both \
+  --num_vis_samples 20
+```
 
-Also used the same predictor you used for training.
+### 3.3 Vanilla
 
-```shell
-python DIPP_model/test_eth_ucy.py \
-  --model_path DIPP_model/training_log/Exp1_plan/model_10_0.2293.pth \
-  --name Exp1_plan_vis \
-  --test_set DIPP_model/data/test/data.npz \
-  --device cuda \
+Vanilla genera el futuro del ego con contexto observado de peatones. Este ejemplo activa Theseus y el mapa.
+
+**Entrenamiento (10 épocas):**
+
+```bash
+python DIPP_model/train.py \
+  --name vanilla_step10 \
+  --task vanilla \
+  --predictor Predictor \
+  --train_set DIPP_model/data/data_ego/step10/eth-hotel/train/data.npz \
+  --valid_set DIPP_model/data/data_ego/step10/eth-hotel/val/data.npz \
+  --pretrain_epochs 2 \
+  --train_epochs 10 \
+  --batch_size 32 \
   --use_planning \
-  --min_neighbors 5
-  --predictor PredictorVAE
-  --save_vis
+  --use_map \
+  --map_root /home/rivas0806/Documentos/DIPP/mapa \
+  --all_scenes
 ```
+
+**Test con visualizaciones:**
+
+```bash
+python DIPP_model/test.py \
+  --model_path DIPP_model/training_log/vanilla_step10_all_scenes \
+  --test_set DIPP_model/data/data_ego/step10/eth-hotel/test/data.npz \
+  --name vanilla_step10_test \
+  --task vanilla \
+  --predictor Predictor \
+  --use_planning \
+  --use_map \
+  --map_root /home/rivas0806/Documentos/DIPP/mapa \
+  --all_scenes \
+  --vis_mode both \
+  --num_vis_samples 20
+```
+
+### 3.4 Joint
+
+Joint predice peatones y genera el plan del ego. Este ejemplo también usa Theseus y mapa.
+
+**Entrenamiento (10 épocas):**
+
+```bash
+python DIPP_model/train.py \
+  --name joint_step10 \
+  --task joint \
+  --predictor Predictor \
+  --train_set DIPP_model/data/data_ego/step10/eth-hotel/train/data.npz \
+  --valid_set DIPP_model/data/data_ego/step10/eth-hotel/val/data.npz \
+  --pretrain_epochs 2 \
+  --train_epochs 10 \
+  --batch_size 32 \
+  --use_planning \
+  --use_map \
+  --map_root /home/rivas0806/Documentos/DIPP/mapa \
+  --all_scenes
+```
+
+**Test con visualizaciones:**
+
+```bash
+python DIPP_model/test.py \
+  --model_path DIPP_model/training_log/joint_step10_all_scenes \
+  --test_set DIPP_model/data/data_ego/step10/eth-hotel/test/data.npz \
+  --name joint_step10_test \
+  --task joint \
+  --predictor Predictor \
+  --use_planning \
+  --use_map \
+  --map_root /home/rivas0806/Documentos/DIPP/mapa \
+  --all_scenes \
+  --vis_mode both \
+  --num_vis_samples 20
+```
+
+Los directorios pasados a `--model_path` son las raíces creadas por entrenamiento con `--all_scenes`; contienen `all_scenes_manifest.json`. Si entrenas con `PredictorVAE`, cambia `--predictor` en entrenamiento y test al mismo valor y configura sus opciones VAE de forma consistente.
 ## Citation
 If you find the repo or the paper useful, please use the following citation:
 ```

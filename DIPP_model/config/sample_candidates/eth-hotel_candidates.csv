@@ -1,0 +1,11 @@
+scene,step,sample_idx,center_frame,ego_pid,neighbors,raw_pedestrians,considered,missing,coverage,category
+eth-hotel,10,1,81,5,2,4,3,1,0.75,simple
+eth-hotel,10,6,131,5,2,4,3,1,0.75,simple
+eth-hotel,10,30,661,24,2,3,3,0,1.0,simple
+eth-hotel,10,476,9341,174,1,2,2,0,1.0,simple
+eth-hotel,10,163,4141,97,3,5,4,1,0.8,moderate
+eth-hotel,10,180,4501,104,3,5,4,1,0.8,moderate
+eth-hotel,10,185,4551,104,3,5,4,1,0.8,moderate
+eth-hotel,10,234,4641,105,4,5,5,0,1.0,moderate
+eth-hotel,10,247,4771,105,4,5,5,0,1.0,moderate
+eth-hotel,10,653,10351,230,3,5,4,1,0.8,moderate

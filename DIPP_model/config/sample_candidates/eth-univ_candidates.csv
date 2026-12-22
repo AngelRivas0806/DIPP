@@ -1,0 +1,11 @@
+scene,step,sample_idx,center_frame,ego_pid,neighbors,raw_pedestrians,considered,missing,coverage,category
+eth-univ,10,3,900,2,1,5,2,3,0.4,simple
+eth-univ,10,10,2960,51,1,4,2,2,0.5,simple
+eth-univ,10,16,3020,51,1,5,2,3,0.4,simple
+eth-univ,10,21,3070,51,1,5,2,3,0.4,simple
+eth-univ,10,26,3120,51,1,7,2,5,0.2857142857142857,simple
+eth-univ,10,61,6490,126,1,5,2,3,0.4,simple
+eth-univ,10,208,9750,230,1,5,2,3,0.4,simple
+eth-univ,10,213,9800,230,1,5,2,3,0.4,simple
+eth-univ,10,331,12140,357,1,6,2,4,0.3333333333333333,simple
+eth-univ,10,336,12190,357,1,3,2,1,0.6666666666666666,simple

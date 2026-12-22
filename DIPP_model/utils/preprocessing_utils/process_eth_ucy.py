@@ -17,6 +17,7 @@ class SeqConfig:
     sample_step: int = 20    # stride del centro (en unidades del CSV)
     k_neighbors: int = 10
     neighbor_radius: float = 7.0  # metros
+    max_agents: int = 50
 
     @property
     def total_len(self) -> int:
@@ -103,6 +104,266 @@ def find_dataset_csvs(datasets_dir: str) -> List[Tuple[str, str]]:
             found.append((ds, p))
     return found
 
+def process_csv_prediction(
+    csv_path: str,
+    cfg: SeqConfig,
+    scene_name: str,
+) -> Dict[str, np.ndarray]:
+
+    """
+    Preprocessing scene-centric para predicción pura.
+
+    Cada muestra corresponde a UNA ventana temporal de la escena.
+
+    No existe:
+        - ego
+        - pseudo-ego
+        - radio de vecinos
+        - selección ego/neighbor
+
+    Todos los peatones válidos de la ventana son tratados
+    como agentes equivalentes.
+
+    Devuelve:
+
+        agents:
+            (N, A, obs_len, 7)
+            [x, y, vx, vy, ax, ay, valid]
+
+        future_agents:
+            (N, A, pred_len, 6)
+
+        agent_mask:
+            (N, A)
+
+        agent_ids:
+            (N, A)
+
+        scene_id:
+            (N,)
+
+        center_frame:
+            (N,)
+
+    donde A = max_agents.
+    """
+
+    df = load_csv(csv_path)
+    idx = TrackIndex(df)
+
+    scene_id = ETH_UCY_DATASETS.index(scene_name)
+
+    obs_samples = []
+    future_samples = []
+    mask_samples = []
+    id_samples = []
+
+    scene_ids = []
+    center_frames = []
+
+    fs = cfg.frame_step
+    stride = cfg.sample_step
+    T = cfg.total_len
+    A = cfg.max_agents
+
+    all_frames = np.sort(df["frame"].unique())
+
+    if all_frames.size == 0:
+        raise ValueError(f"No hay frames en {csv_path}")
+
+    min_center = int(
+        all_frames.min() + (cfg.obs_len - 1) * fs
+    )
+
+    max_center = int(
+        all_frames.max() - cfg.pred_len * fs
+    )
+
+    clipped_windows = 0
+
+    for center in tqdm(
+        range(min_center, max_center + 1, stride),
+        desc=f"prediction {scene_name}",
+        leave=False,
+    ):
+
+        # El frame central tiene que existir realmente
+        center_data = idx.frame_index.get(int(center))
+
+        if center_data is None:
+            continue
+
+        start = center - (cfg.obs_len - 1) * fs
+        end = center + cfg.pred_len * fs
+
+        frames_expected = np.arange(
+            start,
+            end + fs,
+            fs,
+            dtype=np.int64,
+        )
+
+        if frames_expected.size != T:
+            continue
+
+        # Peatones presentes en el último frame observado
+        ped_ids_center, _ = center_data
+
+        valid_agents = []
+
+        for pid in ped_ids_center:
+
+            xy = idx.get_positions(
+                int(pid),
+                frames_expected,
+            )
+
+            # Para esta primera versión exigimos
+            # trayectoria completa obs + future
+            if xy is None:
+                continue
+
+            feat = xy_to_feat(xy, cfg.dt)
+
+            valid_agents.append(
+                (int(pid), feat)
+            )
+
+        if len(valid_agents) == 0:
+            continue
+
+        # Orden determinista
+        valid_agents.sort(key=lambda x: x[0])
+
+        if len(valid_agents) > A:
+            clipped_windows += 1
+            valid_agents = valid_agents[:A]
+
+        # ========================================
+        # Padding
+        # ========================================
+
+        agents = np.zeros(
+            (A, cfg.obs_len, 7),
+            dtype=np.float32,
+        )
+
+        futures = np.zeros(
+            (A, cfg.pred_len, 6),
+            dtype=np.float32,
+        )
+
+        agent_mask = np.zeros(
+            (A,),
+            dtype=np.bool_,
+        )
+
+        agent_ids = np.full(
+            (A,),
+            -1,
+            dtype=np.int64,
+        )
+
+        # ========================================
+        # Guardar agentes
+        # ========================================
+
+        for a, (pid, feat) in enumerate(valid_agents):
+
+            agents[a, :, :6] = feat[:cfg.obs_len]
+
+            # valid flag
+            agents[a, :, 6] = 1.0
+
+            futures[a] = feat[cfg.obs_len:]
+
+            agent_mask[a] = True
+            agent_ids[a] = pid
+
+        obs_samples.append(agents)
+        future_samples.append(futures)
+        mask_samples.append(agent_mask)
+        id_samples.append(agent_ids)
+
+        scene_ids.append(scene_id)
+        center_frames.append(center)
+
+    print(
+        f"[{scene_name}] "
+        f"samples={len(obs_samples)}, "
+        f"clipped_windows={clipped_windows}"
+    )
+
+    # ========================================
+    # Dataset vacío
+    # ========================================
+
+    if len(obs_samples) == 0:
+
+        return {
+            "agents": np.empty(
+                (0, A, cfg.obs_len, 7),
+                dtype=np.float32,
+            ),
+
+            "future_agents": np.empty(
+                (0, A, cfg.pred_len, 6),
+                dtype=np.float32,
+            ),
+
+            "agent_mask": np.empty(
+                (0, A),
+                dtype=np.bool_,
+            ),
+
+            "agent_ids": np.empty(
+                (0, A),
+                dtype=np.int64,
+            ),
+
+            "scene_id": np.empty(
+                (0,),
+                dtype=np.int16,
+            ),
+
+            "center_frame": np.empty(
+                (0,),
+                dtype=np.int64,
+            ),
+        }
+
+    return {
+
+        "agents": np.stack(
+            obs_samples,
+            axis=0,
+        ),
+
+        "future_agents": np.stack(
+            future_samples,
+            axis=0,
+        ),
+
+        "agent_mask": np.stack(
+            mask_samples,
+            axis=0,
+        ),
+
+        "agent_ids": np.stack(
+            id_samples,
+            axis=0,
+        ),
+
+        "scene_id": np.asarray(
+            scene_ids,
+            dtype=np.int16,
+        ),
+
+        "center_frame": np.asarray(
+            center_frames,
+            dtype=np.int64,
+        ),
+    }
 
 def process_csv_ego_only(csv_path: str, cfg: SeqConfig, scene_name: str) -> Dict[str, np.ndarray]:
     """
@@ -245,6 +506,85 @@ def concat_ego_dicts(dicts: List[Dict[str, np.ndarray]], cfg: SeqConfig) -> Dict
     }
     return out
 
+def concat_prediction_dicts(
+    dicts: List[Dict[str, np.ndarray]],
+    cfg: SeqConfig,
+) -> Dict[str, np.ndarray]:
+
+    dicts = [
+        d for d in dicts
+        if d["agents"].shape[0] > 0
+    ]
+
+    A = cfg.max_agents
+
+    if not dicts:
+
+        return {
+
+            "agents": np.empty(
+                (0, A, cfg.obs_len, 7),
+                dtype=np.float32,
+            ),
+
+            "future_agents": np.empty(
+                (0, A, cfg.pred_len, 6),
+                dtype=np.float32,
+            ),
+
+            "agent_mask": np.empty(
+                (0, A),
+                dtype=np.bool_,
+            ),
+
+            "agent_ids": np.empty(
+                (0, A),
+                dtype=np.int64,
+            ),
+
+            "scene_id": np.empty(
+                (0,),
+                dtype=np.int16,
+            ),
+
+            "center_frame": np.empty(
+                (0,),
+                dtype=np.int64,
+            ),
+        }
+
+    return {
+
+        "agents": np.concatenate(
+            [d["agents"] for d in dicts],
+            axis=0,
+        ),
+
+        "future_agents": np.concatenate(
+            [d["future_agents"] for d in dicts],
+            axis=0,
+        ),
+
+        "agent_mask": np.concatenate(
+            [d["agent_mask"] for d in dicts],
+            axis=0,
+        ),
+
+        "agent_ids": np.concatenate(
+            [d["agent_ids"] for d in dicts],
+            axis=0,
+        ),
+
+        "scene_id": np.concatenate(
+            [d["scene_id"] for d in dicts],
+            axis=0,
+        ),
+
+        "center_frame": np.concatenate(
+            [d["center_frame"] for d in dicts],
+            axis=0,
+        ),
+    }
 
 def split_indices(n: int, train_ratio: float, val_ratio: float, seed: int):
     rng = np.random.default_rng(seed)
@@ -278,6 +618,22 @@ def main():
     p.add_argument("--sample_step", type=int, default=20)
     p.add_argument("--k_neighbors", type=int, default=10)
     p.add_argument("--neighbor_radius", type=float, default=7.0, help="Radio alrededor de ego")
+    p.add_argument(
+        "--mode",
+        type=str,
+        default="ego",
+        choices=["ego", "prediction"],
+        help=(
+            "ego: preprocessing original para planning; "
+            "prediction: preprocessing scene-centric sin ego."
+        ),
+    )
+    p.add_argument(
+        "--max_agents",
+        type=int,
+        default=50,
+        help="Máximo número de peatones por ventana en modo prediction.",
+    )
 
     args = p.parse_args()
 
@@ -289,6 +645,7 @@ def main():
         sample_step=args.sample_step,
         k_neighbors=args.k_neighbors,
         neighbor_radius=args.neighbor_radius,
+        max_agents=args.max_agents,
     )
 
     csvs = find_dataset_csvs(args.datasets_dir)
@@ -298,23 +655,84 @@ def main():
     train_csvs = [(name, pth) for (name, pth) in csvs if name != args.leave_out]
     test_csvs = [(name, pth) for (name, pth) in csvs if name == args.leave_out] if args.leave_out else []
 
-    train_parts = [process_csv_ego_only(pth, cfg, scene_name=name) for (name, pth) in train_csvs]
-    train_all = concat_ego_dicts(train_parts, cfg)
+        # Selección del modo de preprocessing
+    if args.mode == "ego":
+        process_fn = process_csv_ego_only
+        concat_fn = concat_ego_dicts
+
+    elif args.mode == "prediction":
+        process_fn = process_csv_prediction
+        concat_fn = concat_prediction_dicts
+
+    else:
+        raise ValueError(f"Modo no soportado: {args.mode}")
+
+
+    print(f"\n[INFO] Preprocessing mode: {args.mode}")
+
+
+    train_parts = [
+        process_fn(
+            pth,
+            cfg,
+            scene_name=name,
+        )
+        for name, pth in train_csvs
+    ]
+
+    train_all = concat_fn(
+        train_parts,
+        cfg,
+    )
 
     if args.split:
-        n = train_all["ego"].shape[0]
-        tr, va = split_indices(n, args.train_ratio, args.val_ratio, args.seed)
 
-        save_npz(os.path.join(args.out_dir, "train", "data.npz"),
-                 {k: v[tr] for k, v in train_all.items()})
-        save_npz(os.path.join(args.out_dir, "val", "data.npz"),
-                 {k: v[va] for k, v in train_all.items()})
+        if args.mode == "ego":
+            n = train_all["ego"].shape[0]
+
+        elif args.mode == "prediction":
+            n = train_all["agents"].shape[0]
+
+        else:
+            raise ValueError(f"Modo no soportado: {args.mode}")
+
+        tr, va = split_indices(
+            n,
+            args.train_ratio,
+            args.val_ratio,
+            args.seed
+        )
+
+        save_npz(
+            os.path.join(args.out_dir, "train", "data.npz"),
+            {k: v[tr] for k, v in train_all.items()}
+        )
+
+        save_npz(
+            os.path.join(args.out_dir, "val", "data.npz"),
+            {k: v[va] for k, v in train_all.items()}
+        )
+
     else:
-        save_npz(os.path.join(args.out_dir, "train_full", "data.npz"), train_all)
+
+        save_npz(
+            os.path.join(args.out_dir, "train_full", "data.npz"),
+            train_all
+        )
+
 
     if test_csvs:
-        test_part = process_csv_ego_only(test_csvs[0][1], cfg, scene_name=test_csvs[0][0])
-        save_npz(os.path.join(args.out_dir, "test", "data.npz"), test_part)
+
+        test_part = process_fn(
+            test_csvs[0][1],
+            cfg,
+            scene_name=test_csvs[0][0]
+        )
+
+        save_npz(
+            os.path.join(args.out_dir, "test", "data.npz"),
+            test_part
+        )
 
 
 if __name__ == "__main__":
